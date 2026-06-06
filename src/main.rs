@@ -1,12 +1,16 @@
-use axum::{Router, response::Html, routing::get};
+use axum::{Router, extract::State, response::Html, routing::get};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::convert::TryInto;
+use std::env;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-const NUT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_NUT_HOST: &str = "192.168.2.1";
+const DEFAULT_NUT_PORT: u16 = 3493;
+const DEFAULT_NUT_UPS_NAME: &str = "qnapups";
+const DEFAULT_NUT_TIMEOUT_SECONDS: u64 = 5;
 
 // 1. DATA LAYOUT
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -15,9 +19,82 @@ pub struct UpsMetric {
     pub value: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct UpsConfig {
+    hostname: String,
+    port: u16,
+    ups_name: String,
+    timeout: Duration,
+}
+
+impl Default for UpsConfig {
+    fn default() -> Self {
+        Self {
+            hostname: DEFAULT_NUT_HOST.into(),
+            port: DEFAULT_NUT_PORT,
+            ups_name: DEFAULT_NUT_UPS_NAME.into(),
+            timeout: Duration::from_secs(DEFAULT_NUT_TIMEOUT_SECONDS),
+        }
+    }
+}
+
+impl UpsConfig {
+    fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    fn from_lookup<F>(mut lookup: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        let hostname = non_empty_value(lookup("NUT_HOST"), "NUT_HOST", defaults.hostname)?;
+        let ups_name = non_empty_value(lookup("NUT_UPS_NAME"), "NUT_UPS_NAME", defaults.ups_name)?;
+        let port = parse_env_value(lookup("NUT_PORT"), "NUT_PORT", defaults.port)?;
+        let timeout_seconds = parse_env_value(
+            lookup("NUT_TIMEOUT_SECONDS"),
+            "NUT_TIMEOUT_SECONDS",
+            DEFAULT_NUT_TIMEOUT_SECONDS,
+        )?;
+
+        if port == 0 {
+            return Err("NUT_PORT must be greater than zero".into());
+        }
+        if timeout_seconds == 0 {
+            return Err("NUT_TIMEOUT_SECONDS must be greater than zero".into());
+        }
+
+        Ok(Self {
+            hostname,
+            port,
+            ups_name,
+            timeout: Duration::from_secs(timeout_seconds),
+        })
+    }
+}
+
+fn non_empty_value(value: Option<String>, name: &str, default: String) -> Result<String, String> {
+    match value {
+        Some(value) if value.trim().is_empty() => Err(format!("{name} must not be empty")),
+        Some(value) => Ok(value),
+        None => Ok(default),
+    }
+}
+
+fn parse_env_value<T>(value: Option<String>, name: &str, default: T) -> Result<T, String>
+where
+    T: std::str::FromStr,
+{
+    value.map_or(Ok(default), |value| {
+        value
+            .parse()
+            .map_err(|_| format!("{name} has an invalid value: {value}"))
+    })
+}
+
 // 2. LOCAL NUT DAEMON TCP READER
-async fn fetch_live_ups_metrics() -> Result<Vec<UpsMetric>, String> {
-    run_with_timeout(NUT_REQUEST_TIMEOUT, fetch_live_ups_metrics_inner()).await
+async fn fetch_live_ups_metrics(config: &UpsConfig) -> Result<Vec<UpsMetric>, String> {
+    run_with_timeout(config.timeout, fetch_live_ups_metrics_inner(config)).await
 }
 
 async fn run_with_timeout<F, T>(timeout: Duration, operation: F) -> Result<T, String>
@@ -29,27 +106,25 @@ where
         .map_err(|_| format!("NUT request timed out after {timeout:?}"))?
 }
 
-async fn fetch_live_ups_metrics_inner() -> Result<Vec<UpsMetric>, String> {
-    let hostname = "192.168.2.1".to_string();
-    let port = 3493;
-
+async fn fetch_live_ups_metrics_inner(config: &UpsConfig) -> Result<Vec<UpsMetric>, String> {
     // Convert the target address cleanly into a rups-native Host definition layout
-    let host_config = (hostname, port).try_into().unwrap_or_default();
+    let host_config = (config.hostname.clone(), config.port)
+        .try_into()
+        .map_err(|e| format!("Invalid NUT host configuration: {e}"))?;
 
     // Use ConfigBuilder to build the setup parameters natively
-    let config = rups::ConfigBuilder::new()
+    let client_config = rups::ConfigBuilder::new()
         .with_host(host_config)
-        .with_timeout(NUT_REQUEST_TIMEOUT)
+        .with_timeout(config.timeout)
         .build();
 
     // Instantiate an asynchronous tokio connection client via Connection::new
-    let mut client = rups::tokio::Connection::new(&config)
+    let mut client = rups::tokio::Connection::new(&client_config)
         .await
         .map_err(|e| format!("NUT Connection failed: {e}"))?;
 
-    // Query your target UPS system by its configuration name (e.g. "qnapups" or "ups")
     let vars = client
-        .list_vars("qnapups")
+        .list_vars(&config.ups_name)
         .await
         .map_err(|e| format!("Failed to retrieve variables: {e}"))?;
 
@@ -136,14 +211,21 @@ fn render_dashboard(metrics: Vec<UpsMetric>) -> String {
     (view! { <UpsDashboard metrics=metrics /> }).to_html()
 }
 
-async fn handle_dashboard_request() -> Html<String> {
-    let ups_data = metrics_from_result(fetch_live_ups_metrics().await);
+async fn handle_dashboard_request(State(config): State<UpsConfig>) -> Html<String> {
+    let ups_data = metrics_from_result(fetch_live_ups_metrics(&config).await);
     Html(render_dashboard(ups_data))
+}
+
+fn build_app(config: UpsConfig) -> Router {
+    Router::new()
+        .route("/", get(handle_dashboard_request))
+        .with_state(config)
 }
 
 #[tokio::main]
 async fn main() {
-    let app = Router::new().route("/", get(handle_dashboard_request));
+    let config = UpsConfig::from_env().expect("Invalid NUT configuration");
+    let app = build_app(config);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
     println!("🚀 Router proof-of-concept listening at http://{}", addr);
@@ -155,12 +237,69 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
 
     fn metric(label: &str, value: &str) -> UpsMetric {
         UpsMetric {
             label: label.into(),
             value: value.into(),
         }
+    }
+
+    #[test]
+    fn config_uses_defaults_when_environment_is_empty() {
+        let config = UpsConfig::from_lookup(|_| None).unwrap();
+
+        assert_eq!(config, UpsConfig::default());
+    }
+
+    #[test]
+    fn config_accepts_environment_overrides() {
+        let config = UpsConfig::from_lookup(|key| {
+            match key {
+                "NUT_HOST" => Some("nut.example.test"),
+                "NUT_PORT" => Some("4242"),
+                "NUT_UPS_NAME" => Some("rack-ups"),
+                "NUT_TIMEOUT_SECONDS" => Some("12"),
+                _ => None,
+            }
+            .map(str::to_string)
+        })
+        .unwrap();
+
+        assert_eq!(
+            config,
+            UpsConfig {
+                hostname: "nut.example.test".into(),
+                port: 4242,
+                ups_name: "rack-ups".into(),
+                timeout: Duration::from_secs(12),
+            }
+        );
+    }
+
+    #[test]
+    fn config_rejects_invalid_values() {
+        let invalid_port =
+            UpsConfig::from_lookup(|key| (key == "NUT_PORT").then(|| "invalid".into()));
+        let empty_ups_name =
+            UpsConfig::from_lookup(|key| (key == "NUT_UPS_NAME").then(|| " ".into()));
+        let zero_timeout =
+            UpsConfig::from_lookup(|key| (key == "NUT_TIMEOUT_SECONDS").then(|| "0".into()));
+
+        assert_eq!(
+            invalid_port,
+            Err("NUT_PORT has an invalid value: invalid".into())
+        );
+        assert_eq!(empty_ups_name, Err("NUT_UPS_NAME must not be empty".into()));
+        assert_eq!(
+            zero_timeout,
+            Err("NUT_TIMEOUT_SECONDS must be greater than zero".into())
+        );
     }
 
     #[tokio::test]
@@ -183,6 +322,42 @@ mod tests {
         .await;
 
         assert_eq!(result, Ok(expected));
+    }
+
+    #[tokio::test]
+    async fn dashboard_route_returns_offline_page_after_nut_timeout() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stalled_server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let app = build_app(UpsConfig {
+            hostname: "127.0.0.1".into(),
+            port,
+            ups_name: "test-ups".into(),
+            timeout: Duration::from_millis(20),
+        });
+
+        let response = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        stalled_server.abort();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("<strong>CONNECTION_STATUS</strong>"));
+        assert!(html.contains(r#"<td class="value">OFFLINE</td>"#));
+        assert!(html.contains("NUT request timed out after 20ms"));
     }
 
     #[test]
