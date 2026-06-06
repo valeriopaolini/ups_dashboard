@@ -2,7 +2,11 @@ use axum::{Router, response::Html, routing::get};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::convert::TryInto;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
+
+const NUT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 // 1. DATA LAYOUT
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -13,6 +17,19 @@ pub struct UpsMetric {
 
 // 2. LOCAL NUT DAEMON TCP READER
 async fn fetch_live_ups_metrics() -> Result<Vec<UpsMetric>, String> {
+    run_with_timeout(NUT_REQUEST_TIMEOUT, fetch_live_ups_metrics_inner()).await
+}
+
+async fn run_with_timeout<F, T>(timeout: Duration, operation: F) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    tokio::time::timeout(timeout, operation)
+        .await
+        .map_err(|_| format!("NUT request timed out after {timeout:?}"))?
+}
+
+async fn fetch_live_ups_metrics_inner() -> Result<Vec<UpsMetric>, String> {
     let hostname = "192.168.2.1".to_string();
     let port = 3493;
 
@@ -22,7 +39,7 @@ async fn fetch_live_ups_metrics() -> Result<Vec<UpsMetric>, String> {
     // Use ConfigBuilder to build the setup parameters natively
     let config = rups::ConfigBuilder::new()
         .with_host(host_config)
-        .with_timeout(std::time::Duration::from_secs(5))
+        .with_timeout(NUT_REQUEST_TIMEOUT)
         .build();
 
     // Instantiate an asynchronous tokio connection client via Connection::new
@@ -144,6 +161,28 @@ mod tests {
             label: label.into(),
             value: value.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn timeout_returns_an_error_for_a_stalled_operation() {
+        let result = run_with_timeout(Duration::from_millis(10), async {
+            std::future::pending::<Result<(), String>>().await
+        })
+        .await;
+
+        assert_eq!(result, Err("NUT request timed out after 10ms".to_string()));
+    }
+
+    #[tokio::test]
+    async fn timeout_preserves_a_completed_result() {
+        let expected = vec![metric("ups.status", "OL")];
+
+        let result = run_with_timeout(Duration::from_secs(1), async {
+            Ok::<_, String>(expected.clone())
+        })
+        .await;
+
+        assert_eq!(result, Ok(expected));
     }
 
     #[test]
