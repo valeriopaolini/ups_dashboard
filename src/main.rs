@@ -1,0 +1,131 @@
+use axum::{Router, response::Html, routing::get};
+use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::convert::TryInto;
+use std::net::SocketAddr;
+
+// 1. DATA LAYOUT
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct UpsMetric {
+    pub label: String,
+    pub value: String,
+}
+
+// 2. LOCAL NUT DAEMON TCP READER
+async fn fetch_live_ups_metrics() -> Result<Vec<UpsMetric>, String> {
+    let hostname = "192.168.2.1".to_string();
+    let port = 3493;
+
+    // Convert the target address cleanly into a rups-native Host definition layout
+    let host_config = (hostname, port).try_into().unwrap_or_default();
+
+    // Use ConfigBuilder to build the setup parameters natively
+    let config = rups::ConfigBuilder::new()
+        .with_host(host_config)
+        .with_timeout(std::time::Duration::from_secs(5))
+        .build();
+
+    // Instantiate an asynchronous tokio connection client via Connection::new
+    let mut client = rups::tokio::Connection::new(&config)
+        .await
+        .map_err(|e| format!("NUT Connection failed: {e}"))?;
+
+    // Query your target UPS system by its configuration name (e.g. "qnapups" or "ups")
+    let vars = client
+        .list_vars("qnapups")
+        .await
+        .map_err(|e| format!("Failed to retrieve variables: {e}"))?;
+
+    let metrics = vars
+        .into_iter()
+        .map(|var| UpsMetric {
+            label: var.name().to_string(),
+            value: var.value().to_string(),
+        })
+        .collect();
+
+    Ok(metrics)
+}
+
+// 3. LEPTOS 0.8 VIEW COMPONENT
+#[component]
+pub fn UpsDashboard(metrics: Vec<UpsMetric>) -> impl IntoView {
+    view! {
+        <html>
+            <head>
+                <title>"UPS Telemetry System"</title>
+                <meta charset="utf-8"/>
+                <style>
+                    "body { font-family: system-ui, sans-serif; max-width: 800px; margin: 40px auto; padding: 0 20px; background-color: #f9f9f9; }"
+                    "table { width: 100%; border-collapse: collapse; background: white; border-radius: 6px; overflow: hidden; box-shadow: 0 2px 5px rgba(0,0,0,0.05); }"
+                    "th, td { padding: 12px 15px; text-align: left; border-bottom: 1px solid #eee; }"
+                    "th { background-color: #0070f3; color: white; font-weight: 600; }"
+                    "td.value { font-family: monospace; color: #0070f3; font-weight: bold; }"
+                    ".btn { display: inline-block; padding: 10px 20px; background: #0070f3; color: white; border: none; border-radius: 4px; font-weight: bold; cursor: pointer; font-size: 14px; text-decoration: none; }"
+                    ".btn:hover { background: #0051b3; }"
+                </style>
+            </head>
+            <body>
+                <h2>"UPS Local Monitoring Panel"</h2>
+
+                <button onclick="window.location.reload();" class="btn">
+                    "Reload Live Metrics"
+                </button>
+
+                <hr style="margin: 20px 0; border: 0; border-top: 1px solid #ddd;" />
+
+                <table>
+                    <thead>
+                        <tr>
+                            <th>"Variable Property"</th>
+                            <th>"Telemetry Value"</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {metrics.into_iter().map(|metric| {
+                            view! {
+                                <tr>
+                                    <td><strong>{metric.label}</strong></td>
+                                    <td class="value">{metric.value}</td>
+                                </tr>
+                            }
+                        }).collect::<Vec<_>>()}
+                    </tbody>
+                </table>
+            </body>
+        </html>
+    }
+}
+
+// 4. AXUM REQUEST HANDLER
+async fn handle_dashboard_request() -> Html<String> {
+    let ups_data = match fetch_live_ups_metrics().await {
+        Ok(data) => data,
+        Err(err_msg) => vec![
+            UpsMetric {
+                label: "CONNECTION_STATUS".into(),
+                value: "OFFLINE".into(),
+            },
+            UpsMetric {
+                label: "ERROR_LOG".into(),
+                value: err_msg,
+            },
+        ],
+    };
+
+    // Render directly to a standard HTML string via .to_html() in Leptos 0.8
+    let html_content = (view! { <UpsDashboard metrics=ups_data.clone() /> }).to_html();
+
+    Html(html_content)
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new().route("/", get(handle_dashboard_request));
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+    println!("🚀 Router proof-of-concept listening at http://{}", addr);
+
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}

@@ -1,0 +1,11 @@
+[package]
+name = "ups_dashboard"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+leptos = { version = "0.8.19", features = ["ssr", "hydrate"] }
+rups = { version = "0.6.1", features = ["async"] }
+serde = { version = "1.0.228", features = ["derive"] }
+tokio = { version = "1.52.3", features = ["full"] }
+axum = { version = "0.8.9" }
